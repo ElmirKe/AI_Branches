@@ -114,7 +114,7 @@ export function BranchPanel() {
         <div className="composer-actions">
           <AttachButton onFiles={(f) => void att.add(f)} disabled={merging} />
           <button className="btn btn-primary" disabled={!canSend} onClick={submit}>
-            {branchOn ? t.branch : t.send} <IconSend size={15} />
+            {branchOn ? t.branchSend : t.send} <IconSend size={15} />
           </button>
         </div>
       </div>
