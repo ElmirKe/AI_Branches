@@ -68,7 +68,9 @@ export async function fetchReply(context: ChatTurn[]): Promise<string> {
         body: JSON.stringify({ messages: context, lang: getLang() }),
         signal: ctrl.signal,
       });
-    } catch {
+    } catch (e) {
+      // подробности для разработчиков — в консоли браузера (F12), пользователю — простой текст
+      console.error(`[api] нет связи с ${API_URL} (проверьте, что сервер запущен и сайт есть в ALLOWED_ORIGINS):`, e);
       throw new ReplyError(
         ctrl.signal.aborted
           ? tr().errTimeout
