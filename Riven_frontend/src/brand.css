@@ -1405,3 +1405,11 @@ body.resizing {
     transition: none;
   }
 }
+
+/* в таблице слова не рвутся посередине: узкая таблица прокручивается вбок */
+.md .table-wrap th,
+.md .table-wrap td {
+  overflow-wrap: normal;
+  word-break: normal;
+  hyphens: auto;
+}
