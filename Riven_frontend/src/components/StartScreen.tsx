@@ -11,7 +11,7 @@ export function StartScreen() {
   const [text, setText] = useState("");
   const ref = useRef<HTMLTextAreaElement>(null);
   const att = useAttachments();
-  const canSend = text.trim().length > 0 || att.images.length > 0;
+  const canSend = (text.trim().length > 0 || att.images.length > 0) && !att.busy;
 
   const submit = () => {
     if (!canSend) return;
@@ -45,7 +45,7 @@ export function StartScreen() {
             onPaste={att.onPaste}
             placeholder={t.startPlaceholder}
           />
-          <AttachPreview images={att.images} onRemove={att.remove} error={att.error} />
+          <AttachPreview images={att.images} onRemove={att.remove} error={att.error} pending={att.pending} />
           <div className="start-attach">
             <AttachButton onFiles={(f) => void att.add(f)} />
           </div>

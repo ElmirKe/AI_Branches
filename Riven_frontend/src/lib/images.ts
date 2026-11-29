@@ -14,7 +14,7 @@ const MAX_INPUT_BYTES = 20 * 1024 * 1024;
 export const isDataUrl = (s: string) => s.startsWith("data:");
 
 export class ImageError extends Error {
-  constructor(public kind: "type" | "size") {
+  constructor(public kind: "type" | "size" | "decode") {
     super(kind);
   }
 }
@@ -28,7 +28,8 @@ export async function fileToDataUrl(file: File): Promise<string> {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image();
       el.onload = () => resolve(el);
-      el.onerror = () => reject(new ImageError("type"));
+      // например, HEIC с iPhone, который браузер не умеет открыть
+      el.onerror = () => reject(new ImageError("decode"));
       el.src = url;
     });
     const scale = Math.min(1, MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));

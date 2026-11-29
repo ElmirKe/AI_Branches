@@ -17,6 +17,7 @@ interface MessageRow {
   branch: string;
   text: string;
   images?: string[] | null;
+  focus?: string | null;
 }
 
 /**
@@ -24,7 +25,9 @@ interface MessageRow {
  * сайт продолжает работать, просто без сохранения картинок.
  */
 let hasImagesColumn = true;
+let hasFocusColumn = true;
 const missingImages = (msg: string) => /images/.test(msg) && /column|schema cache/i.test(msg);
+const missingFocus = (msg: string) => /focus/.test(msg) && /column|schema cache/i.test(msg);
 
 function client() {
   if (!supabase) throw new Error("Supabase не настроен");
@@ -44,7 +47,7 @@ export async function loadTrees(): Promise<ChatTree[]> {
 
   const byChat = new Map<string, Message[]>();
   for (let from = 0; ; from += PAGE) {
-    const cols = hasImagesColumn ? "chat_id,id,parents,role,branch,text,images" : "chat_id,id,parents,role,branch,text";
+    const cols = "chat_id,id,parents,role,branch,text" + (hasImagesColumn ? ",images" : "") + (hasFocusColumn ? ",focus" : "");
     const { data, error: e2 } = await db
       .from("messages")
       .select(cols)
@@ -55,12 +58,18 @@ export async function loadTrees(): Promise<ChatTree[]> {
       from -= PAGE;
       continue;
     }
+    if (e2 && hasFocusColumn && missingFocus(e2.message)) {
+      hasFocusColumn = false;
+      from -= PAGE;
+      continue;
+    }
     if (e2) throw new Error(e2.message);
     const page = (data ?? []) as unknown as MessageRow[];
     for (const r of page) {
       const list = byChat.get(r.chat_id) ?? [];
       const msg: Message = { id: r.id, parents: r.parents ?? [], role: r.role, branch: r.branch, text: r.text };
       if (r.images && r.images.length > 0) msg.images = r.images;
+      if (r.focus) msg.focus = r.focus;
       list.push(msg);
       byChat.set(r.chat_id, list);
     }
@@ -95,7 +104,7 @@ export async function saveChat(tree: ChatTree): Promise<void> {
 /** Создаёт или обновляет сообщения чата. Порядок вставки сохраняется (колонка seq). */
 export async function saveMessages(chatId: string, messages: Message[]): Promise<void> {
   if (messages.length === 0) return;
-  const rows = (withImages: boolean) =>
+  const rows = (withImages: boolean, withFocus = hasFocusColumn) =>
     messages.map((m) => ({
       chat_id: chatId,
       id: m.id,
@@ -105,11 +114,14 @@ export async function saveMessages(chatId: string, messages: Message[]): Promise
       text: m.text,
       // в базу идут только пути загруженных файлов, не data:URL
       ...(withImages ? { images: (m.images ?? []).filter((x) => !x.startsWith("data:")) } : {}),
+      ...(withFocus ? { focus: m.focus ?? null } : {}),
     }));
   let { error } = await client().from("messages").upsert(rows(hasImagesColumn), { onConflict: "chat_id,id" });
-  if (error && hasImagesColumn && missingImages(error.message)) {
-    hasImagesColumn = false;
-    ({ error } = await client().from("messages").upsert(rows(false), { onConflict: "chat_id,id" }));
+  for (let attempt = 0; attempt < 2 && error; attempt++) {
+    if (hasImagesColumn && missingImages(error.message)) hasImagesColumn = false;
+    else if (hasFocusColumn && missingFocus(error.message)) hasFocusColumn = false;
+    else break;
+    ({ error } = await client().from("messages").upsert(rows(hasImagesColumn), { onConflict: "chat_id,id" }));
   }
   if (error) throw new Error(error.message);
 }

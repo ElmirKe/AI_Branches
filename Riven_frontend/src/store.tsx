@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from "react";
 import type { ChatTree, Message, Orientation, Theme } from "./types";
-import { fetchReply, fetchTitle, type ChatTurn } from "./lib/api";
-import { detectList } from "./lib/list";
+import { fetchTitle, streamReply, type ChatTurn } from "./lib/api";
+import { detectList, itemHeadline } from "./lib/list";
 import { shortTitle } from "./lib/title";
 import { deleteChat, loadTrees, saveChat, saveMessages } from "./lib/db";
 import { deleteChatImages, imageUrl, isDataUrl, MAX_IMAGES_PER_MESSAGE, uploadImage } from "./lib/images";
@@ -49,6 +49,7 @@ type Action =
   | { type: "SET_BRANCH_MODE"; on: boolean }
   | { type: "ADD_MESSAGES"; treeId: string; messages: Message[]; select?: string; title?: string }
   | { type: "RESOLVE_PENDING"; treeId: string; id: string; text: string; error?: boolean }
+  | { type: "STREAM_TEXT"; treeId: string; id: string; text: string }
   | { type: "MERGE_START"; id: string }
   | { type: "MERGE_TOGGLE"; id: string }
   | { type: "MERGE_CONFIRM" }
@@ -90,7 +91,7 @@ function newChatId(): string {
 
 /** Подпись сообщения: если она не менялась, повторно в базу его не отправляем. */
 const msgSig = (m: Message) =>
-  `${m.text}\u0000${m.branch}\u0000${m.parents.join(",")}\u0000${(m.images ?? []).filter((x) => !isDataUrl(x)).join(",")}`;
+  `${m.text}\u0000${m.branch}\u0000${m.parents.join(",")}\u0000${(m.images ?? []).filter((x) => !isDataUrl(x)).join(",")}\u0000${m.focus ?? ""}`;
 const chatSig = (t: ChatTree) => JSON.stringify([t.title, t.familyTitles ?? {}]);
 
 function updateTree(state: State, treeId: string, fn: (t: ChatTree) => ChatTree): State {
@@ -138,6 +139,11 @@ function reducer(state: State, a: Action): State {
       }));
       return { ...s, selectedId: a.select ?? s.selectedId, branchMode: false };
     }
+    case "STREAM_TEXT":
+      return updateTree(state, a.treeId, (t) => ({
+        ...t,
+        messages: t.messages.map((m) => (m.id === a.id && m.pending ? { ...m, text: a.text } : m)),
+      }));
     case "RESOLVE_PENDING":
       return updateTree(state, a.treeId, (t) => ({
         ...t,
@@ -358,6 +364,54 @@ export function StoreProvider({ children, user = null }: { children: ReactNode; 
     }
   }, [state.trees]);
 
+  /**
+   * Запросить ответ ИИ для пустого сообщения reply: текст появляется по мере генерации.
+   * line — путь от первого сообщения до вопроса включительно.
+   */
+  const runReply = useCallback((treeId: string, line: Message[], replyId: string): Promise<boolean> => {
+    let latest = "";
+    let frame = 0;
+    let lastFlush = 0;
+    // на телефоне перерисовываем реже: markdown всего ответа — недешёвая операция
+    const minGap = window.matchMedia?.("(max-width: 900px), (hover: none)").matches ? 120 : 50;
+    const flush = () => {
+      frame = 0;
+      lastFlush = performance.now();
+      dispatch({ type: "STREAM_TEXT", treeId, id: replyId, text: latest });
+    };
+    const ctx = line.filter((m) => !m.pending && !m.error && (m.text.trim() !== "" || (m.images?.length ?? 0) > 0));
+    return buildContext(ctx)
+      .then((context) =>
+        streamReply(context, (text) => {
+          latest = text;
+          // не чаще раза в кадр: иначе длинный ответ тормозит на телефоне
+          if (frame) return;
+          const wait = Math.max(0, minGap - (performance.now() - lastFlush));
+          frame = window.setTimeout(() => window.requestAnimationFrame(flush), wait);
+        }),
+      )
+      .then(
+        (text) => {
+          if (frame) window.clearTimeout(frame);
+          frame = -1; // поздний кадр уже ничего не перепишет
+          dispatch({ type: "RESOLVE_PENDING", treeId, id: replyId, text });
+          return true;
+        },
+        (e: unknown) => {
+          if (frame) window.clearTimeout(frame);
+          frame = -1;
+          dispatch({
+            type: "RESOLVE_PENDING",
+            treeId,
+            id: replyId,
+            text: "⚠ " + (e instanceof Error && e.message ? e.message : tr().errReply),
+            error: true,
+          });
+          return false;
+        },
+      );
+  }, []);
+
   const sendMessage = useCallback(
     (text: string, images: string[] = []) => {
       const trimmed = text.trim();
@@ -413,22 +467,9 @@ export function StoreProvider({ children, user = null }: { children: ReactNode; 
       }
 
       // ИИ получает только путь от корня до этого вопроса — соседних веток в нём нет
-      const line = [...history, userMsg].filter(
-        (m) => !m.pending && !m.error && (m.text.trim() !== "" || (m.images?.length ?? 0) > 0),
-      );
-      buildContext(line).then(fetchReply).then(
-        (text) => dispatch({ type: "RESOLVE_PENDING", treeId, id: reply.id, text }),
-        (e: unknown) =>
-          dispatch({
-            type: "RESOLVE_PENDING",
-            treeId,
-            id: reply.id,
-            text: "⚠ " + (e instanceof Error && e.message ? e.message : tr().errReply),
-            error: true,
-          }),
-      );
+      void runReply(treeId, [...history, userMsg], reply.id);
     },
-    [currentTree, index, state.selectedId, state.branchMode, user],
+    [currentTree, index, state.selectedId, state.branchMode, user, runReply],
   );
 
   const deleteTree = useCallback(
@@ -457,16 +498,32 @@ export function StoreProvider({ children, user = null }: { children: ReactNode; 
       if (!m) return;
       const items = detectList(m.text);
       if (items.length < 2) return;
-      const kids: Message[] = items.map((item) => ({
-        id: uid(),
-        parents: [id],
-        role: "assistant",
-        branch: truncate(item, 32),
-        text: item,
-      }));
-      dispatch({ type: "ADD_MESSAGES", treeId: currentTree.id, messages: kids });
+      const treeId = currentTree.id;
+      const history = lineage(id, index.byId);
+      // каждый пункт — новая ветка: сайт сам задаёт вопрос по пункту, ИИ сразу отвечает
+      const pairs = items.map((item, i) => {
+        const head = itemHeadline(item);
+        const question: Message = {
+          id: uid(),
+          parents: [id],
+          role: "user",
+          branch: truncate(head, 32),
+          text: tr().splitQuestion(i + 1, head),
+          focus: item,
+        };
+        const reply: Message = { id: uid(), parents: [question.id], role: "assistant", branch: question.branch, text: "", pending: true };
+        return { question, reply };
+      });
+      dispatch({ type: "ADD_MESSAGES", treeId, messages: pairs.flatMap((p) => [p.question, p.reply]) });
+      // ответы по очереди: так не упираемся в лимит запросов бесплатного ИИ
+      void (async () => {
+        for (const { question, reply } of pairs) {
+          const ok = await runReply(treeId, [...history, question], reply.id);
+          await new Promise((r) => window.setTimeout(r, ok ? 600 : 3000));
+        }
+      })();
     },
-    [index, currentTree.id],
+    [index, currentTree.id, runReply],
   );
 
   const value: Store = {
@@ -513,6 +570,7 @@ async function buildContext(line: Message[]): Promise<ChatTurn[]> {
   for (let i = line.length - 1; i >= 0; i--) {
     const m = line[i];
     const turn: ChatTurn = { role: m.role, content: m.text };
+    if (m.focus) turn.focus = m.focus;
     const imgs = m.role === "user" ? (m.images ?? []) : [];
     if (imgs.length > 0) {
       const keep = imgs.slice(Math.max(0, imgs.length - left));

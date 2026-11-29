@@ -13,6 +13,12 @@ function cleanItem(s: string): string {
     .trim();
 }
 
+/** Короткое название пункта: «**Цели** — зачем сайт…» → «Цели». */
+export function itemHeadline(item: string): string {
+  const head = item.split(/\s[—–-]\s|:\s/)[0].trim();
+  return head.length >= 3 ? head : item;
+}
+
 /**
  * Пункты нумерованного списка верхнего уровня (2+ пункта с номерами подряд: 1, 2, 3…).
  * Пояснения, подпункты и пустые строки между пунктами список не обрывают:

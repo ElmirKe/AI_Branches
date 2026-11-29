@@ -10,6 +10,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /**
@@ -23,7 +24,15 @@ import java.util.regex.Pattern;
 public final class OpenAiClient {
 
     public static final String DEFAULT_BASE_URL = "https://api.groq.com/openai/v1";
-    public static final List<String> DEFAULT_MODELS = List.of("qwen/qwen3-32b", "openai/gpt-oss-120b");
+    /**
+     * Порядок моделей (Groq, ноябрь 2026): у каждой свой лимит 8–12 тыс. токенов в минуту,
+     * поэтому при перегрузке одной запрос уходит следующей.
+     */
+    public static final List<String> DEFAULT_MODELS = List.of(
+            "qwen/qwen3.8-27b", "openai/gpt-oss-120b", "llama-3.3-70b-versatile", "openai/gpt-oss-20b");
+    /** Сколько символов истории отправлять: бесплатный лимит Groq — 8 тыс. токенов в минуту на модель. */
+    static final int MAX_HISTORY_CHARS = 9_000;
+    static final int MAX_ANSWER_TOKENS = 2048;
     /** модели, которые видят картинки (Groq, ноябрь 2026) */
     public static final List<String> DEFAULT_VISION_MODELS = List.of("qwen/qwen3.8-27b");
 
@@ -87,18 +96,72 @@ public final class OpenAiClient {
 
     /** История (последнее — от пользователя) -> ответ модели. */
     public String ask(List<Message> history) {
+        return askStream(history, null);
+    }
+
+    /**
+     * То же, но ответ приходит кусочками: каждый новый кусок текста отдаётся в onDelta
+     * (если onDelta == null — обычный запрос целиком).
+     */
+    public String askStream(List<Message> history, Consumer<String> onDelta) {
+        history = fitToBudget(history, MAX_HISTORY_CHARS);
         boolean withImages = history.stream().anyMatch(m -> !m.getImages().isEmpty());
         if (!withImages) {
-            return askModels(models, history, totalTimeout);
+            return askModels(models, history, totalTimeout, onDelta);
         }
         // есть картинки — отвечает модель-зрение; если она перегружена (на бесплатном Groq лимит у неё
         // маленький), отвечает обычная модель, а картинки заменяются пометкой
         try {
-            return askModels(visionModels, history, totalTimeout.dividedBy(2));
+            return askModels(visionModels, history, totalTimeout.dividedBy(2), onDelta);
         } catch (AiException.Unavailable e) {
             System.err.println("[ai] модель для картинок недоступна, отвечаем без картинок");
-            return askModels(models, withoutImages(history), totalTimeout.dividedBy(2));
+            return askModels(models, withoutImages(history), totalTimeout.dividedBy(2), onDelta);
         }
+    }
+
+    /**
+     * Длинная ветка не влезает в лимит бесплатного Groq (ошибка 413/429 примерно после 20 ответов).
+     * Оставляем системные правила, первый вопрос (тему ветки) и самые свежие сообщения,
+     * а середину заменяем пометкой.
+     */
+    static List<Message> fitToBudget(List<Message> history, int maxChars) {
+        List<Message> system = new ArrayList<>();
+        List<Message> dialog = new ArrayList<>();
+        for (Message m : history) {
+            ("system".equals(m.getRole()) ? system : dialog).add(m);
+        }
+        int total = dialog.stream().mapToInt(m -> m.getContent().length()).sum();
+        if (total <= maxChars || dialog.size() <= 2) {
+            return history;
+        }
+        Message first = dialog.get(0);
+        int left = maxChars - Math.min(first.getContent().length(), maxChars / 4);
+        List<Message> tail = new ArrayList<>();
+        for (int i = dialog.size() - 1; i > 0; i--) {
+            int len = dialog.get(i).getContent().length();
+            if (!tail.isEmpty() && len > left) {
+                break;
+            }
+            tail.add(0, dialog.get(i));
+            left -= len;
+        }
+        // ветка должна продолжаться с ответа ИИ, иначе подряд окажутся две реплики пользователя
+        while (tail.size() > 1 && "user".equals(tail.get(0).getRole())
+                && tail.get(0) != dialog.get(dialog.size() - 1)) {
+            tail.remove(0);
+        }
+        List<Message> out = new ArrayList<>(system);
+        String firstText = first.getContent().length() > maxChars / 4
+                ? first.getContent().substring(0, maxChars / 4) + "…" : first.getContent();
+        out.add(new Message(first.getId(), first.getBranchId(), first.getRole(), firstText, first.getImages()));
+        int skipped = dialog.size() - 1 - tail.size();
+        if (skipped > 0) {
+            out.add(new Message(0, 0, "assistant",
+                    "[Ещё " + skipped + " сообщ. этой ветки опущено, чтобы уместиться в лимит. Опирайся на последние сообщения.]"));
+        }
+        out.addAll(tail);
+        System.err.println("[ai] длинная ветка: отправлено " + (out.size() - system.size()) + " из " + dialog.size() + " сообщений");
+        return out;
     }
 
     /** Та же история, но картинки заменены пометкой для модели. */
@@ -117,7 +180,7 @@ public final class OpenAiClient {
         return out;
     }
 
-    private String askModels(List<String> models, List<Message> history, Duration budget) {
+    private String askModels(List<String> models, List<Message> history, Duration budget, Consumer<String> onDelta) {
         long deadline = System.nanoTime() + budget.toNanos();
         String lastProblem = "нет ответа";
         // модели, которые отклонили именно этот запрос (400): повторять их бессмысленно
@@ -138,17 +201,36 @@ public final class OpenAiClient {
                 boolean withReasoning = true;
                 for (int attempt = 0; attempt < 2; attempt++) {
                     try {
-                        String body = buildRequest(model, history, withReasoning);
+                        String body = buildRequest(model, history, withReasoning, onDelta != null);
                         HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl + "/chat/completions"))
                                 .timeout(timeout)
                                 .header("Content-Type", "application/json")
                                 .header("Authorization", "Bearer " + apiKey)
                                 .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
                                 .build();
-                        HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-                        int code = resp.statusCode();
+                        int code;
+                        String respBody;
+                        String text;
+                        if (onDelta == null) {
+                            HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                            code = resp.statusCode();
+                            respBody = resp.body();
+                            text = code == 200 ? extractAnswer(respBody) : null;
+                        } else {
+                            HttpResponse<java.util.stream.Stream<String>> resp =
+                                    http.send(req, HttpResponse.BodyHandlers.ofLines());
+                            code = resp.statusCode();
+                            if (code == 200) {
+                                respBody = "";
+                                text = readStream(resp.body(), onDelta, model);
+                            } else {
+                                try (java.util.stream.Stream<String> lines = resp.body()) {
+                                    respBody = String.join("\n", lines.toList());
+                                }
+                                text = null;
+                            }
+                        }
                         if (code == 200) {
-                            String text = extractAnswer(resp.body());
                             if (text != null) {
                                 return text;
                             }
@@ -156,7 +238,7 @@ public final class OpenAiClient {
                             System.err.println("[ai] " + lastProblem);
                             break;
                         }
-                        String detail = errorMessage(resp.body());
+                        String detail = errorMessage(respBody);
                         System.err.println("[ai] " + model + " -> HTTP " + code + ": " + detail);
                         // модель не знает параметр рассуждений: повторяем без него
                         if (code == 400 && withReasoning && detail.toLowerCase().contains("reasoning")) {
@@ -176,7 +258,7 @@ public final class OpenAiClient {
                         otherProblems = true;
                         lastProblem = "модель " + model + " ответила " + code;
                     } catch (AiException e) {
-                        throw e; // 401/403: ключ неверный, другие модели не помогут
+                        throw e; // 401/403 или обрыв уже начатого ответа: другие модели не помогут
                     } catch (java.net.http.HttpTimeoutException e) {
                         otherProblems = true;
                         lastProblem = "модель " + model + " не ответила вовремя";
@@ -216,12 +298,17 @@ public final class OpenAiClient {
 
     /** Инструкция для модели: язык, формат записи и честность про отсутствие интернета. */
     static final String SYSTEM_PROMPT =
-            "Отвечай кратко и по делу. "
-            + "Оформляй ответ в Markdown: списки, **жирный** текст, заголовки только при необходимости. "
-            + "Все формулы и математические символы записывай в LaTeX: короткие в одинарных долларах ($x^2$), "
-            + "крупные отдельной строкой в двойных ($$\\frac{a}{b}$$). Не используй \\( \\) и \\[ \\]. "
-            + "У тебя нет доступа к интернету: не выдумывай новости и свежие данные, прямо скажи, "
-            + "что не знаешь актуальной информации.";
+            "You are Riven, a careful and friendly assistant. "
+            + "Answer the question that was asked, directly and to the point; go into detail only when it helps. "
+            + "Write in natural, grammatically correct language, as a well-educated native speaker would: "
+            + "check spelling, agreement, cases and punctuation before you answer. "
+            + "Be accurate. If you are not sure about a fact, say so instead of guessing, and never invent "
+            + "names, numbers, quotes, links or sources. Work out calculations step by step and check the result. "
+            + "You have no internet access: do not make up news or recent data, say that you may not know the latest information. "
+            + "Format the answer in Markdown: lists and **bold** where they help, headings only for long answers, "
+            + "tables only for real comparisons (short cells), code in fenced blocks with the language name. "
+            + "Write every formula and math symbol in LaTeX: inline in single dollars ($x^2$), "
+            + "display formulas on their own line in double dollars ($$\\frac{a}{b}$$). Do not use \\( \\) or \\[ \\].";
 
     /**
      * Правило языка по настройке сайта. ИИ отвечает на выбранном языке, даже если пользователь
@@ -241,6 +328,10 @@ public final class OpenAiClient {
     }
 
     static String buildRequest(String model, List<Message> history, boolean withReasoning) {
+        return buildRequest(model, history, withReasoning, false);
+    }
+
+    static String buildRequest(String model, List<Message> history, boolean withReasoning, boolean stream) {
         // Склеиваем подряд идущие реплики одной роли и начинаем с user: так принимают все провайдеры.
         List<String[]> turns = new ArrayList<>();
         List<List<String>> turnImages = new ArrayList<>();
@@ -296,12 +387,136 @@ public final class OpenAiClient {
             }
             sb.append('}');
         }
-        sb.append("],\"temperature\":0.7");
+        sb.append("],\"temperature\":0.6,\"max_completion_tokens\":").append(MAX_ANSWER_TOKENS);
+        if (stream) {
+            sb.append(",\"stream\":true");
+        }
         String effort = withReasoning ? reasoningEffort(model) : null;
         if (effort != null) {
             sb.append(",\"reasoning_effort\":").append(Json.quote(effort));
         }
         return sb.append('}').toString();
+    }
+
+    /** Обрыв потока, когда часть ответа уже показана пользователю: другую модель пробовать поздно. */
+    static final class StreamBroken extends AiException {
+        StreamBroken() {
+            super("Ответ оборвался. Попробуйте ещё раз.");
+        }
+    }
+
+    /**
+     * Читает поток OpenAI-формата (строки «data: {...}»), отдаёт кусочки текста без блоков <think>.
+     * Возвращает весь текст или null, если модель ничего не написала.
+     */
+    static String readStream(java.util.stream.Stream<String> lines, Consumer<String> onDelta, String model) {
+        ThinkFilter filter = new ThinkFilter();
+        StringBuilder all = new StringBuilder();
+        try (lines) {
+            java.util.Iterator<String> it = lines.iterator();
+            while (it.hasNext()) {
+                String line = it.next();
+                if (!line.startsWith("data:")) {
+                    continue;
+                }
+                String data = line.substring(5).trim();
+                if (data.equals("[DONE]")) {
+                    break;
+                }
+                String piece = deltaText(data);
+                if (piece == null || piece.isEmpty()) {
+                    continue;
+                }
+                String visible = filter.feed(piece);
+                if (all.length() == 0) {
+                    visible = visible.stripLeading();
+                }
+                if (!visible.isEmpty()) {
+                    all.append(visible);
+                    onDelta.accept(visible);
+                }
+            }
+        } catch (java.io.UncheckedIOException e) {
+            System.err.println("[ai] " + model + ": поток оборвался: " + e.getCause());
+            if (all.length() > 0) {
+                throw new StreamBroken();
+            }
+            return null;
+        }
+        String rest = filter.flush();
+        if (!rest.isEmpty() && !(all.length() == 0 && rest.isBlank())) {
+            all.append(rest);
+            onDelta.accept(rest);
+        }
+        String text = all.toString().strip();
+        return text.isEmpty() ? null : text;
+    }
+
+    private static String deltaText(String json) {
+        try {
+            if (Json.parse(json) instanceof Map<?, ?> o && o.get("choices") instanceof List<?> ch && !ch.isEmpty()
+                    && ch.get(0) instanceof Map<?, ?> c && c.get("delta") instanceof Map<?, ?> d
+                    && d.get("content") instanceof String s) {
+                return s;
+            }
+        } catch (Json.ParseException ignored) {
+            // строка-служебка провайдера
+        }
+        return null;
+    }
+
+    /** Убирает из потока блоки <think>…</think>, даже если теги разрезаны между кусочками. */
+    static final class ThinkFilter {
+        private static final String OPEN = "<think>";
+        private static final String CLOSE = "</think>";
+        private final StringBuilder buf = new StringBuilder();
+        private boolean inThink;
+
+        String feed(String piece) {
+            buf.append(piece);
+            StringBuilder out = new StringBuilder();
+            while (true) {
+                if (inThink) {
+                    int end = buf.indexOf(CLOSE);
+                    if (end < 0) {
+                        // держим хвост, который может оказаться началом </think>
+                        int keep = Math.min(buf.length(), CLOSE.length() - 1);
+                        buf.delete(0, buf.length() - keep);
+                        return out.toString();
+                    }
+                    buf.delete(0, end + CLOSE.length());
+                    inThink = false;
+                } else {
+                    int start = buf.indexOf(OPEN);
+                    if (start >= 0) {
+                        out.append(buf, 0, start);
+                        buf.delete(0, start + OPEN.length());
+                        inThink = true;
+                        continue;
+                    }
+                    int keep = partialPrefix(buf, OPEN);
+                    out.append(buf, 0, buf.length() - keep);
+                    buf.delete(0, buf.length() - keep);
+                    return out.toString();
+                }
+            }
+        }
+
+        String flush() {
+            String rest = inThink ? "" : buf.toString();
+            buf.setLength(0);
+            return rest;
+        }
+
+        /** Длина хвоста buf, который совпадает с началом tag. */
+        private static int partialPrefix(CharSequence buf, String tag) {
+            for (int k = Math.min(tag.length() - 1, buf.length()); k > 0; k--) {
+                if (tag.startsWith(buf.subSequence(buf.length() - k, buf.length()).toString())) {
+                    return k;
+                }
+            }
+            return 0;
+        }
     }
 
     /** Текст ответа или null, если его нет. */

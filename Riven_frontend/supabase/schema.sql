@@ -67,3 +67,7 @@ drop policy if exists "images: owner delete" on storage.objects;
 create policy "images: owner delete" on storage.objects
   for delete to authenticated
   using (bucket_id = 'images' and (storage.foldername(name))[1] = auth.uid()::text);
+
+-- ---------------------------------------------------------------- фокус ветки
+-- Пункт плана, которому посвящена ветка, созданная кнопкой «Разложить».
+alter table public.messages add column if not exists focus text;

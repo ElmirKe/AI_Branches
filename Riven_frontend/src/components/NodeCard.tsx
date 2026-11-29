@@ -72,7 +72,7 @@ export function NodeCard({ msg, pos }: Props) {
       </div>
       <div ref={textRef} className={"card-text" + (overflow ? " overflow" : "")}>
         <MessageImages images={msg.images} small />
-        {msg.pending ? <span className="typing" aria-label={t.typing}><i /><i /><i /></span> : msg.role === "assistant" ? <Markdown text={msg.text} /> : <span className="plain">{msg.text}</span>}
+        {msg.pending && !msg.text ? <span className="typing" aria-label={t.typing}><i /><i /><i /></span> : msg.pending ? <div className="streaming"><Markdown text={msg.text} /></div> : msg.role === "assistant" ? <Markdown text={msg.text} /> : <span className="plain">{msg.text}</span>}
       </div>
     </div>
   );

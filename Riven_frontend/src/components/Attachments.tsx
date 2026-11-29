@@ -8,23 +8,29 @@ export function useAttachments() {
   const t = useT();
   const [images, setImages] = useState<string[]>([]);
   const [error, setError] = useState("");
+  // сколько картинок ещё обрабатывается: пока их не 0, отправлять нельзя
+  const [busy, setBusy] = useState(0);
 
   const add = useCallback(
     async (files: File[]) => {
       setError("");
-      const room = MAX_IMAGES_PER_MESSAGE - images.length;
+      const room = MAX_IMAGES_PER_MESSAGE - images.length - busy;
       if (files.length > room) setError(t.imgMax);
-      const out: string[] = [];
-      for (const f of files.slice(0, Math.max(0, room))) {
+      const take = files.slice(0, Math.max(0, room));
+      setBusy((b) => b + take.length);
+      for (const f of take) {
         try {
-          out.push(await fileToDataUrl(f));
+          const d = await fileToDataUrl(f);
+          setImages((prev) => [...prev, d].slice(0, MAX_IMAGES_PER_MESSAGE));
         } catch (e) {
-          setError(e instanceof ImageError && e.kind === "size" ? t.imgSize : t.imgType);
+          const kind = e instanceof ImageError ? e.kind : "decode";
+          setError(kind === "size" ? t.imgSize : kind === "type" ? t.imgType : t.imgDecode);
+        } finally {
+          setBusy((b) => b - 1);
         }
       }
-      if (out.length > 0) setImages((prev) => [...prev, ...out].slice(0, MAX_IMAGES_PER_MESSAGE));
     },
-    [images.length, t],
+    [images.length, busy, t],
   );
 
   /** Вставка картинки из буфера обмена (Ctrl+V) прямо в поле ввода. */
@@ -40,6 +46,8 @@ export function useAttachments() {
 
   return {
     images,
+    busy: busy > 0,
+    pending: busy,
     error,
     add,
     onPaste,
@@ -81,9 +89,19 @@ export function AttachButton({ onFiles, disabled }: { onFiles: (files: File[]) =
   );
 }
 
-export function AttachPreview({ images, onRemove, error }: { images: string[]; onRemove: (i: number) => void; error: string }) {
+export function AttachPreview({
+  images,
+  onRemove,
+  error,
+  pending = 0,
+}: {
+  images: string[];
+  onRemove: (i: number) => void;
+  error: string;
+  pending?: number;
+}) {
   const t = useT();
-  if (images.length === 0 && !error) return null;
+  if (images.length === 0 && !error && pending === 0) return null;
   return (
     <div className="attach-row">
       {images.map((src, i) => (
@@ -93,6 +111,9 @@ export function AttachPreview({ images, onRemove, error }: { images: string[]; o
             <IconClose size={11} />
           </button>
         </span>
+      ))}
+      {Array.from({ length: pending }, (_, i) => (
+        <span key={"p" + i} className="attach-thumb attach-loading" title={t.imgLoading} aria-label={t.imgLoading} />
       ))}
       {error && <span className="attach-error">{error}</span>}
     </div>

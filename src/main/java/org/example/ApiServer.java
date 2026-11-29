@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
@@ -21,6 +22,8 @@ import java.util.function.Function;
  * GET  /api/health  -> {"status":"ok"}
  * POST /api/chat    тело: {"messages":[{"role":"user|assistant","content":"..."}, ...]}
  *                   ответ: {"answer":"..."}  или  {"error":"..."}
+ * POST /api/chat/stream  то же тело; ответ — поток событий (text/event-stream):
+ *                   data: {"delta":"кусочек"} ... data: {"done":true}  или  data: {"error":"..."}
  * POST /api/title   тело: {"kind":"chat|family","texts":["...", ...]}
  *                   ответ: {"title":"..."}  — короткое название по смыслу (до 5 слов)
  * </pre>
@@ -39,7 +42,14 @@ public final class ApiServer {
     static final int MAX_CONTENT_CHARS = 20_000;
 
     private final Function<List<Message>, String> ai;
+    private final StreamingAi streaming;
     private final Set<String> allowedOrigins;
+
+    /** «история -> ответ», который отдаёт текст кусочками по мере генерации. */
+    @FunctionalInterface
+    public interface StreamingAi {
+        String ask(List<Message> history, Consumer<String> onDelta);
+    }
 
     /**
      * @param ai             функция «история -> ответ ИИ» (в проде это AIService::ask)
@@ -47,13 +57,26 @@ public final class ApiServer {
      *                       "*" разрешает всем
      */
     public ApiServer(Function<List<Message>, String> ai, Set<String> allowedOrigins) {
+        // без потоковой модели ответ отдаётся одним куском
+        this(ai, (history, onDelta) -> {
+            String answer = ai.apply(history);
+            if (answer != null && !answer.isBlank()) {
+                onDelta.accept(answer);
+            }
+            return answer;
+        }, allowedOrigins);
+    }
+
+    public ApiServer(Function<List<Message>, String> ai, StreamingAi streaming, Set<String> allowedOrigins) {
         this.ai = ai;
+        this.streaming = streaming;
         this.allowedOrigins = allowedOrigins;
     }
 
     public HttpServer start(int port) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
         server.createContext("/api/health", this::handleHealth);
+        server.createContext("/api/chat/stream", this::handleChatStream);
         server.createContext("/api/chat", this::handleChat);
         server.createContext("/api/title", this::handleTitle);
         server.setExecutor(Executors.newFixedThreadPool(8));
@@ -98,10 +121,7 @@ public final class ApiServer {
 
             List<Message> history;
             try {
-                String body = new String(raw, StandardCharsets.UTF_8);
-                history = parseHistory(body);
-                // правило языка идёт первым, как системная инструкция
-                history.add(0, new Message(0, 0, "system", OpenAiClient.languageRule(parseLang(body))));
+                history = prepareHistory(new String(raw, StandardCharsets.UTF_8));
             } catch (BadRequest | Json.ParseException e) {
                 sendJson(ex, 400, error(e.getMessage()), null);
                 return;
@@ -131,6 +151,104 @@ public final class ApiServer {
             sendJson(ex, 200, "{\"answer\":" + Json.quote(answer) + "}", null);
         } finally {
             ex.close();
+        }
+    }
+
+    /** История из тела запроса + системные правила (язык, фокус ветки). */
+    static List<Message> prepareHistory(String body) {
+        List<Message> history = parseHistory(body);
+        // правила идут первыми, как системные инструкции
+        history.add(0, new Message(0, 0, "system", OpenAiClient.languageRule(parseLang(body))));
+        String focus = parseFocus(body);
+        if (focus != null) {
+            history.add(1, new Message(0, 0, "system", focusRule(focus)));
+        }
+        return history;
+    }
+
+    /** Пункт плана, которому посвящена ветка (последний указанный в истории), или null. */
+    static String parseFocus(String body) {
+        String focus = null;
+        if (Json.parse(body) instanceof Map<?, ?> obj && obj.get("messages") instanceof List<?> list) {
+            for (Object item : list) {
+                if (item instanceof Map<?, ?> m && m.get("focus") instanceof String f && !f.isBlank()) {
+                    focus = f.length() > 300 ? f.substring(0, 300) : f.strip();
+                }
+            }
+        }
+        return focus;
+    }
+
+    /** Ветка, созданная кнопкой «Разложить», работает только над своим пунктом. */
+    static String focusRule(String focus) {
+        return "Focus rule: this conversation branch is dedicated to ONE item of the plan given earlier: \""
+                + focus.replace('"', '\'') + "\". Work only on this item: go deeper, give concrete options, "
+                + "examples, pros and cons and practical steps within it. Do not suggest moving on to the other "
+                + "items of that plan and do not list them as next steps, unless the user explicitly asks to move on "
+                + "or this item is fully finished. Any next steps you suggest must stay inside this item.";
+    }
+
+    private void handleChatStream(HttpExchange ex) throws IOException {
+        try {
+            if (handlePreflight(ex)) {
+                return;
+            }
+            if (!"POST".equals(ex.getRequestMethod())) {
+                sendJson(ex, 405, error("Только POST"), "POST, OPTIONS");
+                return;
+            }
+            byte[] raw = ex.getRequestBody().readNBytes(MAX_BODY_BYTES + 1);
+            if (raw.length > MAX_BODY_BYTES) {
+                sendJson(ex, 413, error("Запрос слишком большой"), null);
+                return;
+            }
+            List<Message> history;
+            try {
+                history = prepareHistory(new String(raw, StandardCharsets.UTF_8));
+            } catch (BadRequest | Json.ParseException e) {
+                sendJson(ex, 400, error(e.getMessage()), null);
+                return;
+            }
+
+            addCors(ex);
+            ex.getResponseHeaders().set("Content-Type", "text/event-stream; charset=utf-8");
+            ex.getResponseHeaders().set("Cache-Control", "no-cache");
+            ex.getResponseHeaders().set("X-Accel-Buffering", "no"); // прокси не должны копить поток
+            ex.sendResponseHeaders(200, 0);
+            OutputStream os = ex.getResponseBody();
+            long t0 = System.currentTimeMillis();
+            try {
+                String answer = streaming.ask(history, delta -> event(os, "{\"delta\":" + Json.quote(delta) + "}"));
+                if (answer == null || answer.isBlank()) {
+                    event(os, error("ИИ вернул пустой ответ"));
+                } else {
+                    event(os, "{\"done\":true}");
+                }
+                System.out.println("[api] /api/chat/stream: " + history.size() + " сообщ., "
+                        + (System.currentTimeMillis() - t0) + " мс");
+            } catch (AiException e) {
+                System.err.println("[api] ИИ: " + e.getMessage());
+                event(os, error(e.getMessage()));
+            } catch (java.io.UncheckedIOException e) {
+                System.err.println("[api] пользователь закрыл соединение");
+            } catch (RuntimeException e) {
+                System.err.println("[api] ИИ вернул ошибку: " + e);
+                event(os, error("ИИ-сервис не ответил. Подробности в логе сервера."));
+            }
+        } catch (java.io.UncheckedIOException e) {
+            System.err.println("[api] поток прерван: " + e.getCause());
+        } finally {
+            ex.close();
+        }
+    }
+
+    /** Одно событие потока; сразу отправляется в сеть. */
+    private static void event(OutputStream os, String json) {
+        try {
+            os.write(("data: " + json + "\n\n").getBytes(StandardCharsets.UTF_8));
+            os.flush();
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException(e);
         }
     }
 

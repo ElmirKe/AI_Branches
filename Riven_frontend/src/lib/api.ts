@@ -32,6 +32,8 @@ export interface ChatTurn {
   content: string;
   /** ссылки на картинки (data:URL или временная https-ссылка) */
   images?: string[];
+  /** пункт плана, которому посвящена ветка (кнопка «Разложить») */
+  focus?: string;
 }
 
 /**
@@ -91,6 +93,112 @@ export async function fetchReply(context: ChatTurn[]): Promise<string> {
       throw new ReplyError(tr().errEmpty);
     }
     return data.answer;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+/** Сколько ждать, пока ИИ начнёт отвечать или пришлёт следующий кусок. */
+const STREAM_IDLE_MS = 60_000;
+let streamUnsupported = false;
+
+/**
+ * Ответ ИИ кусочками: onText получает весь уже напечатанный текст.
+ * Если сервер старый (нет /api/chat/stream), тихо берём обычный ответ целиком.
+ */
+export async function streamReply(context: ChatTurn[], onText: (text: string) => void): Promise<string> {
+  if (!usesRealBackend) {
+    const full = await fetchReply(context);
+    // показываем «печать» и без сервера, чтобы интерфейс вёл себя одинаково
+    for (let i = 1; i <= 12; i++) {
+      onText(full.slice(0, Math.ceil((full.length * i) / 12)));
+      await new Promise((r) => window.setTimeout(r, 25));
+    }
+    return full;
+  }
+  if (streamUnsupported) {
+    const full = await fetchReply(context);
+    onText(full);
+    return full;
+  }
+
+  const ctrl = new AbortController();
+  let timer = window.setTimeout(() => ctrl.abort(), STREAM_IDLE_MS);
+  const touch = () => {
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => ctrl.abort(), STREAM_IDLE_MS);
+  };
+  let text = "";
+  try {
+    let res: Response;
+    try {
+      res = await fetch(`${API_URL}/api/chat/stream`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messages: context, lang: getLang() }),
+        signal: ctrl.signal,
+      });
+    } catch (e) {
+      console.error(`[api] нет связи с ${API_URL} (проверьте, что сервер запущен и сайт есть в ALLOWED_ORIGINS):`, e);
+      throw new ReplyError(ctrl.signal.aborted ? tr().errTimeout : tr().errConnect(API_URL));
+    }
+    if (res.status === 404 || res.status === 405) {
+      streamUnsupported = true;
+      window.clearTimeout(timer);
+      const full = await fetchReply(context);
+      onText(full);
+      return full;
+    }
+    if (!res.ok || !res.body) {
+      let msg = tr().errStatus(res.status);
+      try {
+        const data = await res.json();
+        if (typeof data?.error === "string") msg = data.error;
+      } catch {
+        /* не JSON */
+      }
+      throw new ReplyError(msg);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await reader.read();
+      } catch {
+        throw new ReplyError(ctrl.signal.aborted ? tr().errTimeout : tr().errConnect(API_URL));
+      }
+      if (chunk.done) break;
+      touch();
+      buf += decoder.decode(chunk.value, { stream: true });
+      let cut: number;
+      while ((cut = buf.indexOf("\n\n")) >= 0) {
+        const event = buf.slice(0, cut);
+        buf = buf.slice(cut + 2);
+        for (const line of event.split("\n")) {
+          if (!line.startsWith("data:")) continue;
+          let data: { delta?: unknown; done?: unknown; error?: unknown };
+          try {
+            data = JSON.parse(line.slice(5));
+          } catch {
+            continue;
+          }
+          if (typeof data.error === "string") {
+            // часть ответа уже есть — оставляем её и дописываем пометку
+            if (text) return text + "\n\n⚠ " + data.error;
+            throw new ReplyError(data.error);
+          }
+          if (typeof data.delta === "string") {
+            text += data.delta;
+            onText(text);
+          }
+        }
+      }
+    }
+    if (text.trim() === "") throw new ReplyError(tr().errEmpty);
+    return text;
   } finally {
     window.clearTimeout(timer);
   }

@@ -10,11 +10,21 @@ export function Sidebar() {
   const { state, newTree, user, syncStatus } = useStore();
   const t = useT();
   const [open, setOpen] = useState(false);
+  // на телефоне список чатов спрятан за кнопкой «Чаты»
+  const [chatsOpen, setChatsOpen] = useState(false);
+  useEffect(() => setChatsOpen(false), [state.currentTreeId]);
   return (
-    <aside className="sidebar">
+    <aside className={"sidebar" + (chatsOpen ? " chats-open" : "")}>
       <div className="brand">
         <Wordmark height={34} />
       </div>
+      <button
+        className="btn chats-toggle"
+        aria-expanded={chatsOpen}
+        onClick={() => setChatsOpen((v) => !v)}
+      >
+        {t.chats} · {state.trees.length}
+      </button>
       <button className="btn btn-primary" onClick={newTree}>
         <IconPlus size={16} /> {t.newChat}
       </button>

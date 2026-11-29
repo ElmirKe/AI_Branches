@@ -38,6 +38,7 @@ public class Main {
                 .collect(Collectors.toCollection(HashSet::new));
 
         java.util.function.Function<java.util.List<Message>, String> ai;
+        ApiServer.StreamingAi streaming = null;
         String description;
         if (llmKey != null) {
             String baseUrl = env("LLM_BASE_URL") != null ? env("LLM_BASE_URL") : OpenAiClient.DEFAULT_BASE_URL;
@@ -47,7 +48,9 @@ public class Main {
             java.util.List<String> vision = env("LLM_VISION_MODELS") == null
                     ? OpenAiClient.DEFAULT_VISION_MODELS
                     : Arrays.stream(env("LLM_VISION_MODELS").split(",")).map(String::trim).filter(m -> !m.isEmpty()).toList();
-            ai = new OpenAiClient(llmKey, models, vision, baseUrl)::ask;
+            OpenAiClient client = new OpenAiClient(llmKey, models, vision, baseUrl);
+            ai = client::ask;
+            streaming = client::askStream;
             description = "OpenAI-совместимый API " + baseUrl + ", модели по очереди: " + models + ", для картинок: " + vision;
         } else {
             // Список моделей по порядку: если первая перегружена, берётся следующая.
@@ -57,7 +60,7 @@ public class Main {
             ai = new GeminiClient(geminiKey, models)::ask;
             description = "Gemini (запасной вариант), модели по очереди: " + models;
         }
-        new ApiServer(ai, origins).start(port);
+        (streaming != null ? new ApiServer(ai, streaming, origins) : new ApiServer(ai, origins)).start(port);
 
         System.out.println("AI Chat backend запущен: http://localhost:" + port + "/api/health");
         System.out.println("ИИ: " + description);
