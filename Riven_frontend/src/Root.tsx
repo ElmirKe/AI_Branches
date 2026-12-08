@@ -5,12 +5,22 @@ import { StoreProvider } from "./store";
 import App from "./App";
 import { tr } from "./lib/i18n";
 import { AuthScreen } from "./components/AuthScreen";
+import { Intro } from "./components/Intro";
 
 /**
  * Если Supabase настроен — сначала вход. Без настроек сайт работает локально, как раньше
  * (чаты живут только в памяти страницы).
  */
 export default function Root() {
+  return (
+    <>
+      <Screens />
+      <Intro />
+    </>
+  );
+}
+
+function Screens() {
   const [session, setSession] = useState<Session | null>(null);
   const [ready, setReady] = useState(!supabase);
 

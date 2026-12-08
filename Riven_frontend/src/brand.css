@@ -1413,3 +1413,326 @@ body.resizing {
   word-break: normal;
   hyphens: auto;
 }
+
+/* ============================================================
+   Заставка при первом заходе (components/Intro.tsx), ~3.4 с
+   ============================================================ */
+.intro {
+  --intro-bg: #05060d;
+  --intro-line: #7f8cff;
+  --intro-violet: #9a7bff;
+  --intro-glow-a: #3f58c8;
+  --intro-glow-b: #6a4fe0;
+  --intro-corner-a: #0c1124;
+  --intro-corner-b: #05060d;
+  --intro-spark: #e4e6ff;
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  overflow: hidden;
+  background: var(--intro-bg);
+  cursor: pointer;
+  animation: intro-out 0.6s cubic-bezier(0.4, 0, 0.2, 1) 2.8s both;
+}
+.intro.theme-light {
+  --intro-bg: #f1f1fa;
+  --intro-line: #6f76f0;
+  --intro-violet: #9478f0;
+  --intro-glow-a: #8f9bf5;
+  --intro-glow-b: #b09af5;
+  --intro-corner-a: #e6e7f8;
+  --intro-corner-b: #f1f1fa;
+  --intro-spark: #4b4fd6;
+}
+.intro.intro-skip {
+  animation: intro-out 0.3s ease both;
+}
+/* в конце рисунок плавно становится той же картинкой, что лежит под сайтом */
+.intro-photo {
+  position: absolute;
+  inset: 0;
+  background: var(--intro-bg) url("/bg-dark.webp") center / cover no-repeat;
+  opacity: 0;
+  animation: intro-fade-in 0.6s ease 2s both;
+}
+.intro.theme-light .intro-photo {
+  background-image: url("/bg-light.webp");
+}
+.intro-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+/* свечение */
+.i-glow {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: intro-glow 1.6s cubic-bezier(0.2, 0.7, 0.2, 1) 0.05s both;
+}
+.i-glow-b {
+  animation-delay: 0.35s;
+}
+.i-corner {
+  animation: intro-fade-in 0.9s ease 0.25s both;
+}
+
+/* линии рисуются: длина пути = 1 (pathLength) */
+.i-draw {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: intro-draw 1.15s cubic-bezier(0.65, 0, 0.35, 1) 0.15s forwards;
+}
+.i-arc-glow {
+  opacity: 0.35;
+}
+.i-comet {
+  stroke-dasharray: 0.05 1;
+  stroke-dashoffset: 0.05;
+  opacity: 0;
+  animation: intro-comet 1.15s cubic-bezier(0.65, 0, 0.35, 1) 0.15s both;
+}
+/* круги: длина окружности приходит через --len */
+.i-ring {
+  stroke-dasharray: var(--len);
+  stroke-dashoffset: var(--len);
+  animation: intro-ring 1.3s cubic-bezier(0.55, 0, 0.25, 1) forwards;
+}
+.i-ring-1 {
+  animation-delay: 0.3s;
+}
+.i-ring-2 {
+  animation-delay: 0.45s;
+}
+.i-ring-3 {
+  animation-delay: 0.55s;
+}
+.i-ring-4 {
+  animation-delay: 0.7s;
+}
+
+/* центр: знак, вордмарк, слоган */
+.intro-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 22px;
+  animation: intro-center-out 0.6s cubic-bezier(0.4, 0, 0.2, 1) 2.8s both;
+}
+.intro-skip .intro-center {
+  animation: none;
+}
+.intro-mark-wrap {
+  position: relative;
+  width: 120px;
+  height: 98px;
+}
+.intro-mark {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.i-branch {
+  stroke: var(--intro-line);
+  stroke-width: 1.4;
+  stroke-linecap: butt;
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: intro-draw 0.5s cubic-bezier(0.5, 0, 0.3, 1) forwards;
+}
+.i-branch-stem {
+  animation-delay: 0.75s;
+}
+.i-branch-l,
+.i-branch-r {
+  animation-delay: 0.85s;
+}
+.i-node {
+  fill: var(--intro-bg);
+  stroke: var(--intro-line);
+  stroke-width: 1.4;
+  transform-box: fill-box;
+  transform-origin: center;
+  opacity: 0;
+  animation: intro-pop 0.45s cubic-bezier(0.3, 1.5, 0.5, 1) forwards;
+}
+.i-node-top {
+  animation-delay: 0.5s;
+}
+.i-node-l {
+  animation-delay: 1.2s;
+}
+.i-node-m {
+  fill: var(--intro-line);
+  animation: intro-pop 0.45s cubic-bezier(0.3, 1.5, 0.5, 1) 1.3s forwards, intro-lit 1.2s ease 1.45s both;
+}
+.i-node-r {
+  animation-delay: 1.4s;
+}
+/* волны расходятся от знака, как круги на фоне */
+.intro-wave {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 120px;
+  height: 120px;
+  margin: -60px 0 0 -60px;
+  border: 1px solid var(--intro-line);
+  border-radius: 50%;
+  opacity: 0;
+  animation: intro-wave 1.4s cubic-bezier(0.2, 0.6, 0.3, 1) 1.45s both;
+}
+.intro-wave-2 {
+  animation-delay: 1.65s;
+}
+.intro-word {
+  height: 64px;
+  width: auto;
+  clip-path: inset(0 50% 0 50%);
+  filter: blur(6px);
+  opacity: 0;
+  animation: intro-word 0.8s cubic-bezier(0.25, 0.8, 0.25, 1) 1.55s forwards;
+}
+.intro.theme-light .intro-word {
+  /* вордмарк светлый — на светлом фоне делаем его тёмным, как на сайте */
+  filter: invert(1) hue-rotate(180deg) brightness(0.5) saturate(1.4) blur(6px);
+  animation-name: intro-word-light;
+}
+.intro-tag {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 300;
+  letter-spacing: 0.7em;
+  color: var(--intro-line);
+  opacity: 0;
+  animation: intro-tag 0.9s cubic-bezier(0.2, 0.7, 0.2, 1) 1.95s forwards;
+}
+.intro-tag b {
+  font-weight: 500;
+  color: var(--intro-spark);
+}
+
+@keyframes intro-out {
+  to {
+    opacity: 0;
+    visibility: hidden;
+  }
+}
+@keyframes intro-fade-in {
+  to {
+    opacity: 1;
+  }
+}
+@keyframes intro-glow {
+  from {
+    opacity: 0;
+    transform: scale(0.55);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes intro-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+@keyframes intro-comet {
+  0% {
+    opacity: 0;
+    stroke-dashoffset: 0.05;
+  }
+  10% {
+    opacity: 1;
+  }
+  85% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    stroke-dashoffset: -0.97;
+  }
+}
+@keyframes intro-ring {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+@keyframes intro-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.3);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes intro-lit {
+  0% {
+    filter: drop-shadow(0 0 0 transparent);
+  }
+  40% {
+    filter: drop-shadow(0 0 6px var(--intro-line));
+  }
+  100% {
+    filter: drop-shadow(0 0 2px var(--intro-line));
+  }
+}
+@keyframes intro-wave {
+  0% {
+    opacity: 0;
+    transform: scale(0.4);
+  }
+  8% {
+    opacity: 0.6;
+  }
+  100% {
+    opacity: 0;
+    transform: scale(4.5);
+  }
+}
+@keyframes intro-word {
+  to {
+    clip-path: inset(0 0 0 0);
+    filter: blur(0);
+    opacity: 1;
+  }
+}
+@keyframes intro-word-light {
+  to {
+    clip-path: inset(0 0 0 0);
+    filter: invert(1) hue-rotate(180deg) brightness(0.5) saturate(1.4) blur(0);
+    opacity: 1;
+  }
+}
+@keyframes intro-tag {
+  to {
+    opacity: 1;
+    letter-spacing: 0.32em;
+  }
+}
+@keyframes intro-center-out {
+  to {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.97);
+  }
+}
+@media (max-width: 640px) {
+  .intro-mark-wrap {
+    width: 92px;
+    height: 75px;
+  }
+  .intro-word {
+    height: 46px;
+  }
+  .intro-tag {
+    font-size: 12px;
+  }
+}
